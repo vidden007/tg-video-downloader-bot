@@ -17,7 +17,7 @@ const ROOT = existsSync(path.join(__dirname, 'package.json')) ? __dirname : path
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 if (!BOT_TOKEN) {
-  console.error('âŒ BOT_TOKEN not found in .env');
+  console.error('❌ BOT_TOKEN not found in .env');
   process.exit(1);
 }
 
@@ -36,9 +36,30 @@ const TELEGRAM_PROXY_URL = (process.env.TELEGRAM_PROXY_URL || '').trim();
 
 const JS_RUNTIME_ARGS = ['--js-runtimes', 'node'];
 
-// yt-dlp: use the bundled binary if present, otherwise the one on PATH.
 const BUNDLED_YTDLP = path.join(ROOT, 'bin', 'yt-dlp');
-const YTDLP_PATH = process.env.YTDLP_PATH || (existsSync(BUNDLED_YTDLP) ? BUNDLED_YTDLP : 'yt-dlp');
+const BUNDLED_FFMPEG = path.join(ROOT, 'bin', 'ffmpeg');
+
+// yt-dlp: env override, bundled binary, or download it on first run.
+async function resolveYtdlp() {
+  if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
+  if (existsSync(BUNDLED_YTDLP)) return BUNDLED_YTDLP;
+  try {
+    console.log('📥 Downloading yt-dlp...');
+    await fs.mkdir(path.join(ROOT, 'bin'), { recursive: true });
+    const res = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp', { redirect: 'follow' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1_000_000) throw new Error(`unexpected size ${buf.length}`);
+    await fs.writeFile(BUNDLED_YTDLP, buf);
+    await fs.chmod(BUNDLED_YTDLP, 0o755).catch(() => {});
+    console.log('✅ yt-dlp ready');
+    return BUNDLED_YTDLP;
+  } catch (e) {
+    console.warn('⚠️ Could not fetch bundled yt-dlp, falling back to PATH:', e.message);
+    return 'yt-dlp';
+  }
+}
+const YTDLP_PATH = await resolveYtdlp();
 
 const limit = pLimit(CONCURRENT_DOWNLOADS);
 
@@ -62,10 +83,21 @@ const COOKIE_ARGS = process.env.COOKIES_FROM_BROWSER
     ? ['--cookies', cookieFile]
     : [];
 
-// ffmpeg: prefer the bundled static binary (bin/ffmpeg), else whatever is on PATH.
-const BUNDLED_FFMPEG = path.join(ROOT, 'bin', 'ffmpeg');
-const ffmpegPath = process.env.FFMPEG_PATH || (existsSync(BUNDLED_FFMPEG) ? BUNDLED_FFMPEG : '');
-if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+// ffmpeg: prefer the bundled static binary, else the npm-provided static build.
+let ffmpegPath = process.env.FFMPEG_PATH || (existsSync(BUNDLED_FFMPEG) ? BUNDLED_FFMPEG : '');
+if (!ffmpegPath) {
+  try {
+    const m = await import('@ffmpeg-installer/ffmpeg');
+    ffmpegPath = (m && m.default && m.default.path) || (m && m.path) || '';
+  } catch {
+    ffmpegPath = '';
+  }
+}
+if (ffmpegPath) {
+  ffmpeg.setFfmpegPath(ffmpegPath);
+} else {
+  console.warn('⚠️ ffmpeg not found yet (will retry per command if ffmpeg is installed later).');
+}
 
 // Initialize yt-dlp
 const ytDlpWrap = new YoutubeDlWrap(YTDLP_PATH);
@@ -82,7 +114,7 @@ const botOptions = TELEGRAM_PROXY_URL
   : {};
 const bot = new Telegraf(BOT_TOKEN, botOptions);
 
-console.log('ðŸ¤– Config:', {
+console.log('🤖 Config:', {
   ytdlp: YTDLP_PATH,
   ffmpeg: ffmpegPath || '(PATH)',
   cookies: COOKIE_ARGS.length ? COOKIE_ARGS.join(' ') : 'none',
@@ -195,7 +227,7 @@ async function sendWithRetry(fn, maxRetries = 3, delayMs = 2000) {
 
 async function sendVideoInParts(ctx, videoPath, fileName, caption) {
   const stats = await fs.stat(videoPath);
-  
+
   if (stats.size <= MAX_FILE_SIZE) {
     // Small enough to send directly
     await sendWithRetry(() =>
@@ -208,29 +240,29 @@ async function sendVideoInParts(ctx, videoPath, fileName, caption) {
   }
 
   // Split and send parts
-  await ctx.reply(`ðŸ“¦ ÙØ§ÛŒÙ„ ${(stats.size / 1024 / 1024).toFixed(1)}MB Ø§Ø³ØªØŒ Ø¯Ø± Ø­Ø§Ù„ ØªÙ‚Ø³ÛŒÙ… Ø¨Ù‡ Ø¨Ø®Ø´â€ŒÙ‡Ø§ÛŒ Û´Û¹ Ù…Ú¯Ø§Ø¨Ø§ÛŒØªÛŒ...`);
-  
+  await ctx.reply(`📦 فایل ${(stats.size / 1024 / 1024).toFixed(1)}MB است، در حال تقسیم به بخش‌های ۴۹ مگابایتی...`);
+
   const parts = await splitVideo(videoPath);
-  
+
   for (let i = 0; i < parts.length; i++) {
     const partPath = parts[i];
     const partStats = await fs.stat(partPath);
     const partName = fileName.replace('.mp4', `_part${i + 1}.mp4`);
-    
+
     await sendWithRetry(() =>
       ctx.replyWithVideo(
         { source: partPath },
-        { 
-          caption: `${caption}\n\nðŸ“Ž Ø¨Ø®Ø´ ${i + 1} Ø§Ø² ${parts.length} (${(partStats.size / 1024 / 1024).toFixed(1)}MB)`,
+        {
+          caption: `${caption}\n\n📎 بخش ${i + 1} از ${parts.length} (${(partStats.size / 1024 / 1024).toFixed(1)}MB)`,
           filename: partName
         }
       )
     );
-    
+
     // Clean up part after sending
     await fs.unlink(partPath).catch(() => {});
   }
-  
+
   // Clean up split directory
   const splitDir = path.dirname(parts[0]);
   await fs.rmdir(splitDir).catch(() => {});
@@ -239,18 +271,18 @@ async function sendVideoInParts(ctx, videoPath, fileName, caption) {
 async function processDownload(ctx, url, platform) {
   const userId = ctx.from.id;
   const queue = userQueues.get(userId) || [];
-  
+
   // Add to queue
   const task = { url, platform, ctx, timestamp: Date.now() };
   queue.push(task);
   userQueues.set(userId, queue);
-  
+
   const position = queue.length;
   if (position > 1) {
-    await ctx.reply(`â³ Ø¯Ø± ØµÙ Ø¯Ø§Ù†Ù„ÙˆØ¯: Ù…ÙˆÙ‚Ø¹ÛŒØª ${position}`);
+    await ctx.reply(`⏳ در صف دانلود: موقعیت ${position}`);
     return;
   }
-  
+
   // Process queue
   while (queue.length > 0) {
     const current = queue[0];
@@ -260,22 +292,22 @@ async function processDownload(ctx, url, platform) {
       });
     } catch (error) {
       console.error('Queue processing error:', error);
-      await current.ctx.reply('âŒ Ø®Ø·Ø§ Ø¯Ø± Ø¯Ø§Ù†Ù„ÙˆØ¯: ' + error.message);
+      await current.ctx.reply('❌ خطا در دانلود: ' + error.message);
     }
     queue.shift();
     userQueues.set(userId, queue);
-    
+
     if (queue.length > 0) {
-      await queue[0].ctx.reply('ðŸš€ Ø´Ø±ÙˆØ¹ Ø¯Ø§Ù†Ù„ÙˆØ¯ Ø¨Ø¹Ø¯ÛŒ...');
+      await queue[0].ctx.reply('🚀 شروع دانلود بعدی...');
     }
   }
-  
+
   userQueues.delete(userId);
 }
 
 async function downloadAndSend(ctx, url, platform) {
-  const statusMsg = await ctx.reply('ðŸ” Ø¯Ø± Ø­Ø§Ù„ Ø¯Ø±ÛŒØ§ÙØª Ø§Ø·Ù„Ø§Ø¹Ø§Øª ÙˆÛŒØ¯ÛŒÙˆ...');
-  
+  const statusMsg = await ctx.reply('🔍 در حال دریافت اطلاعات ویدیو...');
+
   try {
     // Get video info first
     const info = await getVideoInfo(url);
@@ -283,65 +315,65 @@ async function downloadAndSend(ctx, url, platform) {
     const duration = info.duration || 0;
     const safeTitle = title.replace(/[<>:"/\\|?*]/g, '_').substring(0, 100);
     const fileName = `${safeTitle}.mp4`;
-    
+
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       statusMsg.message_id,
       undefined,
-      `â¬‡ï¸ Ø¯Ø± Ø­Ø§Ù„ Ø¯Ø§Ù†Ù„ÙˆØ¯: ${title}\nâ± Ù…Ø¯Øª Ø²Ù…Ø§Ù†: ${Math.floor(duration/60)}:${String(duration%60).padStart(2,'0')}`
+      `⬇️ در حال دانلود: ${title}\n⏱ مدت زمان: ${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')}`
     );
-    
+
     // Download
     const outputPath = path.join(DOWNLOAD_DIR, `${Date.now()}_${fileName}`);
     await downloadVideo(url, outputPath);
-    
+
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       statusMsg.message_id,
       undefined,
-      `âœ… Ø¯Ø§Ù†Ù„ÙˆØ¯ Ú©Ø§Ù…Ù„ Ø´Ø¯ØŒ Ø¯Ø± Ø­Ø§Ù„ Ø§Ø±Ø³Ø§Ù„...`
+      `✅ دانلود کامل شد، در حال ارسال...`
     );
-    
+
     // Send
-    await sendVideoInParts(ctx, outputPath, fileName, `ðŸ“¹ ${title}\nðŸ”— ${url}`);
-    
+    await sendVideoInParts(ctx, outputPath, fileName, `📹 ${title}\n🔗 ${url}`);
+
     // Cleanup
     await fs.unlink(outputPath).catch(() => {});
     await ctx.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id);
-    
+
   } catch (error) {
     console.error('Download error:', error);
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       statusMsg.message_id,
       undefined,
-      `âŒ Ø®Ø·Ø§: ${error.message}`
+      `❌ خطا: ${error.message}`
     );
   }
 }
 
 // Bot handlers
 bot.start((ctx) => ctx.reply(
-  'ðŸ‘‹ Ø³Ù„Ø§Ù…! Ù…Ù† Ø±Ø¨Ø§Øª Ø¯Ø§Ù†Ù„ÙˆØ¯ ÙˆÛŒØ¯ÛŒÙˆ Ù‡Ø³ØªÙ….\n\n' +
-  'ðŸ“¥ ÙÙ‚Ø· Ù„ÛŒÙ†Ú© ÛŒÙˆØªÛŒÙˆØ¨ ÛŒØ§ Ø§ÛŒÚ©Ø³ (ØªÙˆÛŒÛŒØªØ±) Ø±Ùˆ Ø¨ÙØ±Ø³ØªÛŒØ¯.\n' +
-  'ðŸ”— Ù„ÛŒÙ†Ú©â€ŒÙ‡Ø§ÛŒ Ù¾Ø´ØªÛŒØ¨Ø§Ù†ÛŒ Ø´Ø¯Ù‡:\n' +
-  '  â€¢ youtube.com/watch?v=...\n' +
-  '  â€¢ youtu.be/...\n' +
-  '  â€¢ youtube.com/shorts/...\n' +
-  '  â€¢ x.com/user/status/...\n' +
-  '  â€¢ twitter.com/user/status/...\n\n' +
-  'ðŸ“¦ ÙØ§ÛŒÙ„â€ŒÙ‡Ø§ÛŒ Ø¨Ø²Ø±Ú¯ØªØ± Ø§Ø² Û´Û¹ Ù…Ú¯Ø§Ø¨Ø§ÛŒØª Ø¨Ù‡ ØµÙˆØ±Øª Ø®ÙˆØ¯Ú©Ø§Ø± Ø¨Ø®Ø´â€ŒØ¨Ù†Ø¯ÛŒ Ù…ÛŒâ€ŒØ´ÙˆÙ†Ø¯.'
+  '👋 سلام! من ربات دانلود ویدیو هستم.\n\n' +
+  '📥 فقط لینک یوتیوب یا ایکس (توییتر) رو بفرستید.\n' +
+  '🔗 لینک‌های پشتیبانی شده:\n' +
+  '  • youtube.com/watch?v=...\n' +
+  '  • youtu.be/...\n' +
+  '  • youtube.com/shorts/...\n' +
+  '  • x.com/user/status/...\n' +
+  '  • twitter.com/user/status/...\n\n' +
+  '📦 فایل‌های بزرگتر از ۴۹ مگابایت به صورت خودکار بخش‌بندی می‌شوند.'
 ));
 
 bot.on('text', async (ctx) => {
   const text = ctx.message.text;
   const urls = extractUrls(text);
-  
+
   if (urls.length === 0) {
-    await ctx.reply('âŒ Ù„ÛŒÙ†Ú© Ù…Ø¹ØªØ¨Ø± ÛŒÙˆØªÛŒÙˆØ¨ ÛŒØ§ Ø§ÛŒÚ©Ø³ Ù¾ÛŒØ¯Ø§ Ù†Ø´Ø¯.');
+    await ctx.reply('❌ لینک معتبر یوتیوب یا ایکس پیدا نشد.');
     return;
   }
-  
+
   for (const { url, platform } of urls) {
     await processDownload(ctx, url, platform);
   }
@@ -353,12 +385,12 @@ bot.catch((err, ctx) => {
   if (err.response && err.response.description) {
     console.error('Telegram error:', err.response.description);
   }
-  ctx.reply('âš ï¸ Ø®Ø·Ø§: ' + (err.message || 'Ø®Ø·Ø§ÛŒ Ø¯Ø§Ø®Ù„ÛŒ')).catch(() => {});
+  ctx.reply('⚠️ خطا: ' + (err.message || 'خطای داخلی')).catch(() => {});
 });
 
 // Graceful shutdown
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
 
-console.log('ðŸ¤– Bot starting...');
-bot.launch().then(() => console.log('âœ… Bot is running!'));
+console.log('🤖 Bot starting...');
+bot.launch().then(() => console.log('✅ Bot is running!'));
