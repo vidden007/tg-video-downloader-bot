@@ -333,7 +333,7 @@ async function downloadAndSend(ctx, url, platform) {
 
     // Download
     const outputPath = path.join(DOWNLOAD_DIR, `${Date.now()}_${fileName}`);
-    await downloadVideo(url, outputPath);
+    await downloadVideo(url, outputPath, { maxHeight: 720 });
 
     await ctx.telegram.editMessageText(
       ctx.chat.id,
