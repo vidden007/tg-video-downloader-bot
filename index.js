@@ -22,7 +22,7 @@ if (!BOT_TOKEN) {
 }
 
 // Config
-const MAX_FILE_SIZE = 49 * 1024 * 1024; // 49MB (safe margin under 50MB)
+const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB (safer margin under 50MB, faster Telegram upload)
 const DOWNLOAD_DIR = path.join(ROOT, 'downloads');
 const TEMP_DIR = path.join(ROOT, 'temp');
 const CONCURRENT_DOWNLOADS = 2;
@@ -213,10 +213,18 @@ async function splitVideo(inputPath, chunkSizeMB = 49) {
   });
 }
 
-async function sendWithRetry(fn, maxRetries = 3, delayMs = 2000) {
+async function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Telegram request timed out after ${ms / 1000}s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function sendWithRetry(fn, maxRetries = 3, delayMs = 3000) {
   for (let i = 0; i < maxRetries; i++) {
     try {
-      return await fn();
+      return await withTimeout(fn(), 75000); // 75s hard cap per attempt
     } catch (error) {
       console.error(`Attempt ${i + 1}/${maxRetries} failed:`, error.message);
       if (i === maxRetries - 1) throw error;
@@ -240,7 +248,7 @@ async function sendVideoInParts(ctx, videoPath, fileName, caption) {
   }
 
   // Split and send parts
-  await ctx.reply(`📦 فایل ${(stats.size / 1024 / 1024).toFixed(1)}MB است، در حال تقسیم به بخش‌های ۴۹ مگابایتی...`);
+  await ctx.reply(`📦 فایل ${(stats.size / 1024 / 1024).toFixed(1)}MB است، در حال تقسیم به بخش‌های ۲۵ مگابایتی...`);
 
   const parts = await splitVideo(videoPath);
 
