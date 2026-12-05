@@ -103,15 +103,19 @@ if (ffmpegPath) {
 const ytDlpWrap = new YoutubeDlWrap(YTDLP_PATH);
 
 // Bot setup; Telegram goes direct unless TELEGRAM_PROXY_URL is set.
-const botOptions = TELEGRAM_PROXY_URL
-  ? {
-      telegram: {
-        agent: /^socks/i.test(TELEGRAM_PROXY_URL)
-          ? new SocksProxyAgent(TELEGRAM_PROXY_URL)
-          : new HttpsProxyAgent(TELEGRAM_PROXY_URL)
+const botOptions = {
+  // Large video uploads can take longer than Telegraf's 90s default.
+  handlerTimeout: 300000,
+  ...(TELEGRAM_PROXY_URL
+    ? {
+        telegram: {
+          agent: /^socks/i.test(TELEGRAM_PROXY_URL)
+            ? new SocksProxyAgent(TELEGRAM_PROXY_URL)
+            : new HttpsProxyAgent(TELEGRAM_PROXY_URL)
+        }
       }
-    }
-  : {};
+    : {})
+};
 const bot = new Telegraf(BOT_TOKEN, botOptions);
 
 console.log('🤖 Config:', {
@@ -178,7 +182,7 @@ async function downloadVideo(url, outputPath, options = {}) {
   }
 }
 
-async function splitVideo(inputPath, chunkSizeMB = 49) {
+async function splitVideo(inputPath, chunkSizeMB = 25) {
   const outputDir = path.join(TEMP_DIR, `split_${Date.now()}`);
   await fs.mkdir(outputDir, { recursive: true });
 
@@ -224,7 +228,7 @@ async function withTimeout(promise, ms) {
 async function sendWithRetry(fn, maxRetries = 3, delayMs = 3000) {
   for (let i = 0; i < maxRetries; i++) {
     try {
-      return await withTimeout(fn(), 75000); // 75s hard cap per attempt
+      return await withTimeout(fn(), 180000); // 180s hard cap per attempt
     } catch (error) {
       console.error(`Attempt ${i + 1}/${maxRetries} failed:`, error.message);
       if (i === maxRetries - 1) throw error;
@@ -238,12 +242,24 @@ async function sendVideoInParts(ctx, videoPath, fileName, caption) {
 
   if (stats.size <= MAX_FILE_SIZE) {
     // Small enough to send directly
-    await sendWithRetry(() =>
-      ctx.replyWithVideo(
-        { source: videoPath },
-        { caption, filename: fileName }
-      )
-    );
+    try {
+      await sendWithRetry(() =>
+        ctx.replyWithVideo(
+          { source: videoPath },
+          { caption, filename: fileName }
+        )
+      );
+    } catch (videoError) {
+      // Some networks reject video uploads; a document upload uses the same
+      // endpoint but is handled differently by Telegram.
+      console.error('sendVideo failed, falling back to sendDocument:', videoError.message);
+      await sendWithRetry(() =>
+        ctx.replyWithDocument(
+          { source: videoPath, filename: fileName },
+          { caption }
+        )
+      );
+    }
     return;
   }
 
@@ -321,7 +337,14 @@ async function downloadAndSend(ctx, url, platform) {
     const info = await getVideoInfo(url);
     const title = info.title || 'video';
     const duration = info.duration || 0;
-    const safeTitle = title.replace(/[<>:"/\\|?*]/g, '_').substring(0, 100);
+    // Telegram multipart uploads break on non-ASCII filenames (invalid header),
+    // so the file sent over the wire always gets an ASCII name.
+    const safeTitle = title
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/[<>:"/\\|?*]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .substring(0, 80) || 'video';
     const fileName = `${safeTitle}.mp4`;
 
     await ctx.telegram.editMessageText(
@@ -370,7 +393,7 @@ bot.start((ctx) => ctx.reply(
   '  • youtube.com/shorts/...\n' +
   '  • x.com/user/status/...\n' +
   '  • twitter.com/user/status/...\n\n' +
-  '📦 فایل‌های بزرگتر از ۴۹ مگابایت به صورت خودکار بخش‌بندی می‌شوند.'
+  '📦 فایل‌های بزرگتر از ۲۵ مگابایت به صورت خودکار بخش‌بندی می‌شوند.'
 ));
 
 bot.on('text', async (ctx) => {
@@ -400,5 +423,32 @@ bot.catch((err, ctx) => {
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
 
+bot.on('polling_error', (err) => {
+  console.error('Polling error:', err.message || err);
+});
+
+async function launchWithRetry(maxAttempts = 30) {
+  for (let i = 1; i <= maxAttempts; i++) {
+    try {
+      await bot.launch();
+      console.log('✅ Bot is running!');
+      return;
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      // During a redeploy the old container may still be polling. Wait for it
+      // to stop instead of crashing the new one.
+      if (msg.includes('409') && i < maxAttempts) {
+        console.warn(`⚠️ 409 conflict (old instance still polling), retry ${i}/${maxAttempts} in 5s...`);
+        await new Promise(r => setTimeout(r, 5000));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 console.log('🤖 Bot starting...');
-bot.launch().then(() => console.log('✅ Bot is running!'));
+launchWithRetry().catch((err) => {
+  console.error('Fatal launch error:', err.message || err);
+  process.exit(1);
+});
