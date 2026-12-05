@@ -237,28 +237,44 @@ async function sendWithRetry(fn, maxRetries = 3, delayMs = 3000) {
   }
 }
 
+// Upload through Node's built-in fetch (undici) instead of Telegraf/node-fetch.
+// Telegraf streams multipart bodies without a Content-Length, which some hosts
+// (and Node 26) turn into "socket hang up" on larger uploads. undici sends a
+// proper Content-Length and works reliably here.
+async function telegramUpload(method, chatId, filePath, fileName, caption, field = 'video') {
+  const buf = await fs.readFile(filePath);
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (caption) form.append('caption', caption);
+  if (method === 'sendVideo') form.append('supports_streaming', 'true');
+  form.append(field, new Blob([buf], { type: 'video/mp4' }), fileName);
+
+  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    body: form
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Telegram ${method} HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  if (!json.ok) throw new Error(`Telegram ${method}: ${json.description || res.status}`);
+  return json;
+}
+
 async function sendVideoInParts(ctx, videoPath, fileName, caption) {
   const stats = await fs.stat(videoPath);
+  const chatId = ctx.chat.id;
 
   if (stats.size <= MAX_FILE_SIZE) {
     // Small enough to send directly
     try {
-      await sendWithRetry(() =>
-        ctx.replyWithVideo(
-          { source: videoPath },
-          { caption, filename: fileName }
-        )
-      );
+      await sendWithRetry(() => telegramUpload('sendVideo', chatId, videoPath, fileName, caption, 'video'));
     } catch (videoError) {
-      // Some networks reject video uploads; a document upload uses the same
-      // endpoint but is handled differently by Telegram.
       console.error('sendVideo failed, falling back to sendDocument:', videoError.message);
-      await sendWithRetry(() =>
-        ctx.replyWithDocument(
-          { source: videoPath, filename: fileName },
-          { caption }
-        )
-      );
+      await sendWithRetry(() => telegramUpload('sendDocument', chatId, videoPath, fileName, caption, 'document'));
     }
     return;
   }
@@ -274,12 +290,13 @@ async function sendVideoInParts(ctx, videoPath, fileName, caption) {
     const partName = fileName.replace('.mp4', `_part${i + 1}.mp4`);
 
     await sendWithRetry(() =>
-      ctx.replyWithVideo(
-        { source: partPath },
-        {
-          caption: `${caption}\n\n📎 بخش ${i + 1} از ${parts.length} (${(partStats.size / 1024 / 1024).toFixed(1)}MB)`,
-          filename: partName
-        }
+      telegramUpload(
+        'sendVideo',
+        chatId,
+        partPath,
+        partName,
+        `${caption}\n\n📎 بخش ${i + 1} از ${parts.length} (${(partStats.size / 1024 / 1024).toFixed(1)}MB)`,
+        'video'
       )
     );
 
