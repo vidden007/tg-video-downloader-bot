@@ -10,6 +10,7 @@ import pLimit from 'p-limit';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 
@@ -588,6 +589,46 @@ async function startXray() {
 }
 
 await startXray();
+
+// Quick startup check so a broken proxy/YouTube path shows up in the logs
+// immediately instead of waiting for the first user request.
+async function selfTest() {
+  if (!XRAY_ENABLED || !PROXY_ARGS.length) return;
+  try {
+    const agent = new SocksProxyAgent(XRAY_SOCKS_URL);
+    const ip = await new Promise((resolve, reject) => {
+      https
+        .get('https://api.ipify.org', { agent, timeout: 20000 }, (res) => {
+          let data = '';
+          res.on('data', (c) => (data += c));
+          res.on('end', () => resolve(data.trim()));
+        })
+        .on('error', reject)
+        .on('timeout', function () { this.destroy(new Error('timeout')); });
+    });
+    console.log('🧪 Proxy exit IP:', ip);
+  } catch (e) {
+    console.warn('🧪 Proxy check failed:', e.message);
+  }
+  try {
+    const out = await ytDlpWrap.execPromise([
+      ...PROXY_ARGS,
+      ...JS_RUNTIME_ARGS,
+      ...COOKIE_ARGS,
+      '--skip-download',
+      '--print',
+      '%(title)s',
+      '--extractor-args',
+      'youtube:player_client=web_embedded',
+      'https://youtu.be/WFP-1NjSagI'
+    ]);
+    console.log('🧪 YouTube self-test OK:', String(out).trim().slice(0, 120));
+  } catch (e) {
+    console.warn('🧪 YouTube self-test failed:', String((e && e.message) || e).slice(0, 400));
+  }
+}
+
+await selfTest();
 
 console.log('🤖 Bot starting...');
 launchWithRetry().catch((err) => {
