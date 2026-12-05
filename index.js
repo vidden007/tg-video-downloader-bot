@@ -146,15 +146,42 @@ function extractUrls(text) {
   return urls;
 }
 
+// YouTube frequently answers datacenter IPs with "Sign in to confirm you're not
+// a bot". Different player clients have different levels of protection, so try
+// the most permissive ones before giving up. The first client that works is
+// reused for the actual download.
+const YT_CLIENT_FALLBACKS = [
+  [],
+  ['--extractor-args', 'youtube:player_client=tv_simply'],
+  ['--extractor-args', 'youtube:player_client=tv'],
+  ['--extractor-args', 'youtube:player_client=android_vr'],
+  ['--extractor-args', 'youtube:player_client=web_safari'],
+  ['--extractor-args', 'youtube:player_client=mweb']
+];
+
 async function getVideoInfo(url) {
-  try {
-    const args = [...PROXY_ARGS, ...JS_RUNTIME_ARGS, ...COOKIE_ARGS, url];
-    const info = await ytDlpWrap.getVideoInfo(args);
-    return info;
-  } catch (error) {
-    console.error('Error getting video info:', error.message);
-    throw new Error('Failed to get video info: ' + error.message);
+  const isYouTube = /youtube\.com|youtu\.be/i.test(url);
+  const chains = isYouTube ? YT_CLIENT_FALLBACKS : [[]];
+  let lastError;
+
+  for (let i = 0; i < chains.length; i++) {
+    const extra = chains[i];
+    try {
+      const args = [...PROXY_ARGS, ...JS_RUNTIME_ARGS, ...COOKIE_ARGS, ...extra, url];
+      const info = await ytDlpWrap.getVideoInfo(args);
+      if (extra.length) console.log(`✅ YouTube client #${i} worked: ${extra.join(' ')}`);
+      return { info, extraArgs: extra };
+    } catch (error) {
+      lastError = error;
+      const msg = String((error && error.message) || error);
+      console.warn(`YouTube attempt ${i + 1}/${chains.length} failed: ${msg.slice(0, 300)}`);
+      if (!/not a bot|Sign in to confirm|player response|HTTP Error 4|Video unavailable|unable to extract/i.test(msg)) {
+        break;
+      }
+    }
   }
+
+  throw new Error('Failed to get video info: ' + ((lastError && lastError.message) || 'unknown'));
 }
 
 async function downloadVideo(url, outputPath, options = {}) {
@@ -162,16 +189,14 @@ async function downloadVideo(url, outputPath, options = {}) {
     ...PROXY_ARGS,
     ...JS_RUNTIME_ARGS,
     ...COOKIE_ARGS,
+    ...(options.extraArgs || []),
     '-f', options.format || 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+    ...(options.maxHeight ? ['--format-sort', `res:${options.maxHeight}`] : []),
     '-o', outputPath,
     '--no-playlist',
     '--merge-output-format', 'mp4',
     url
   ];
-
-  if (options.maxHeight) {
-    args.splice(2, 0, `--format-sort`, `res:${options.maxHeight}`);
-  }
 
   try {
     await ytDlpWrap.execPromise(args);
@@ -351,7 +376,7 @@ async function downloadAndSend(ctx, url, platform) {
 
   try {
     // Get video info first
-    const info = await getVideoInfo(url);
+    const { info, extraArgs } = await getVideoInfo(url);
     const title = info.title || 'video';
     const duration = info.duration || 0;
     // Telegram multipart uploads break on non-ASCII filenames (invalid header),
@@ -373,7 +398,7 @@ async function downloadAndSend(ctx, url, platform) {
 
     // Download
     const outputPath = path.join(DOWNLOAD_DIR, `${Date.now()}_${fileName}`);
-    await downloadVideo(url, outputPath, { maxHeight: 720 });
+    await downloadVideo(url, outputPath, { maxHeight: 720, extraArgs });
 
     await ctx.telegram.editMessageText(
       ctx.chat.id,
