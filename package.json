@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "postinstall": "node scripts/fetch-binaries.mjs"
+    "postinstall": "node fetch-binaries.mjs"
   },
   "engines": {
     "node": ">=20"
