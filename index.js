@@ -10,6 +10,8 @@ import pLimit from 'p-limit';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import http from 'node:http';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,9 +30,22 @@ const DOWNLOAD_DIR = path.join(ROOT, 'downloads');
 const TEMP_DIR = path.join(ROOT, 'temp');
 const CONCURRENT_DOWNLOADS = 2;
 
+// An optional local Xray proxy gives yt-dlp a clean egress IP for YouTube,
+// which blocks datacenter addresses. When XRAY_CONFIG_B64/XRAY_CONFIG is set,
+// the bot starts Xray and sends yt-dlp through its local SOCKS5 listener.
+const XRAY_CONFIG_B64 = (process.env.XRAY_CONFIG_B64 || '').trim();
+const XRAY_CONFIG_INLINE = (process.env.XRAY_CONFIG || '').trim();
+const XRAY_ENABLED = Boolean(XRAY_CONFIG_B64 || XRAY_CONFIG_INLINE);
+const XRAY_SOCKS_PORT = Number(process.env.XRAY_SOCKS_PORT) || 10808;
+const XRAY_SOCKS_URL = `socks5h://127.0.0.1:${XRAY_SOCKS_PORT}`;
+
 // Proxy used for yt-dlp/ffmpeg downloads. Empty = connect directly.
-const PROXY_URL = (process.env.YTDLP_PROXY_URL ?? process.env.PROXY_URL ?? '').trim();
-const PROXY_ARGS = PROXY_URL ? ['--proxy', PROXY_URL] : [];
+const PROXY_URL = (
+  process.env.YTDLP_PROXY_URL ??
+  process.env.PROXY_URL ??
+  (XRAY_ENABLED ? XRAY_SOCKS_URL : '')
+).trim();
+let PROXY_ARGS = PROXY_URL ? ['--proxy', PROXY_URL] : [];
 
 // Proxy used for the Telegram connection itself. Empty = connect directly.
 const TELEGRAM_PROXY_URL = (process.env.TELEGRAM_PROXY_URL || '').trim();
@@ -152,6 +167,7 @@ function extractUrls(text) {
 // the most permissive ones before giving up. The first client that works is
 // reused for the actual download.
 const YT_CLIENT_FALLBACKS = [
+  ['--extractor-args', 'youtube:player_client=web_embedded'],
   [],
   ['--extractor-args', 'youtube:player_client=tv_simply'],
   ['--extractor-args', 'youtube:player_client=tv'],
@@ -500,6 +516,78 @@ async function launchWithRetry(maxAttempts = 30) {
     }
   }
 }
+
+const XRAY_BIN = path.join(ROOT, 'bin', 'xray');
+const XRAY_CONFIG_PATH = path.join(TEMP_DIR, 'xray-config.json');
+let xrayProc = null;
+
+function waitForPort(host, port, timeoutMs = 25000) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const attempt = () => {
+      const socket = net.connect({ host, port });
+      socket.setTimeout(2000);
+      socket.once('connect', () => {
+        socket.destroy();
+        resolve();
+      });
+      const retry = () => {
+        socket.destroy();
+        if (Date.now() > deadline) {
+          reject(new Error(`SOCKS port ${host}:${port} not ready after ${timeoutMs / 1000}s`));
+        } else {
+          setTimeout(attempt, 500);
+        }
+      };
+      socket.once('error', retry);
+      socket.once('timeout', retry);
+    };
+    attempt();
+  });
+}
+
+async function startXray() {
+  if (!XRAY_ENABLED) return;
+  try {
+    const config = XRAY_CONFIG_B64
+      ? Buffer.from(XRAY_CONFIG_B64, 'base64').toString('utf8')
+      : XRAY_CONFIG_INLINE;
+    JSON.parse(config); // validate before spawning
+    await fs.writeFile(XRAY_CONFIG_PATH, config);
+
+    if (!existsSync(XRAY_BIN)) {
+      console.warn('⚠️ XRAY_CONFIG is set but bin/xray is missing; using a direct connection');
+      PROXY_ARGS = [];
+      return;
+    }
+
+    const launch = () => {
+      xrayProc = spawn(XRAY_BIN, ['run', '-c', XRAY_CONFIG_PATH], { stdio: ['ignore', 'pipe', 'pipe'] });
+      xrayProc.stdout.on('data', (d) => process.stdout.write(`[xray] ${d}`));
+      xrayProc.stderr.on('data', (d) => process.stderr.write(`[xray] ${d}`));
+      xrayProc.on('exit', (code, signal) => {
+        xrayProc = null;
+        if (signal === 'SIGTERM' || signal === 'SIGKILL') return;
+        console.warn(`⚠️ xray exited (${code ?? signal}); restarting in 3s`);
+        setTimeout(launch, 3000);
+      });
+    };
+    launch();
+
+    await waitForPort('127.0.0.1', XRAY_SOCKS_PORT);
+    console.log(`✅ Xray proxy ready (${XRAY_SOCKS_URL})`);
+  } catch (e) {
+    console.warn('⚠️ Xray proxy failed to start:', e.message);
+    console.warn('⚠️ Falling back to a direct connection for yt-dlp');
+    PROXY_ARGS = [];
+    if (xrayProc) {
+      try { xrayProc.kill('SIGTERM'); } catch {}
+      xrayProc = null;
+    }
+  }
+}
+
+await startXray();
 
 console.log('🤖 Bot starting...');
 launchWithRetry().catch((err) => {
