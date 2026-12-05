@@ -26,7 +26,12 @@ if (!BOT_TOKEN) {
 }
 
 // Config
-const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB (safer margin under 50MB, faster Telegram upload)
+// Telegram's Bot API rejects uploads over 50MB. Stay under it with margin.
+const TELEGRAM_LIMIT = 48 * 1024 * 1024;
+// Files up to this size are sent in one piece.
+const MAX_FILE_SIZE = 45 * 1024 * 1024;
+// Target size of each part when a video has to be split.
+const TARGET_PART_SIZE = 35 * 1024 * 1024;
 const DOWNLOAD_DIR = path.join(ROOT, 'downloads');
 const TEMP_DIR = path.join(ROOT, 'temp');
 const CONCURRENT_DOWNLOADS = 2;
@@ -225,57 +230,103 @@ async function downloadVideo(url, outputPath, options = {}) {
   }
 }
 
-async function splitVideo(inputPath, chunkSizeMB = 25) {
-  const outputDir = path.join(TEMP_DIR, `split_${Date.now()}`);
-  await fs.mkdir(outputDir, { recursive: true });
-
+// ffmpeg's `segment` muxer has no size-based option (there is no
+// `-segment_size`), so parts are cut by time. With `-c copy` the result is a
+// pure stream copy and the bytes map to time almost linearly, so the segment
+// length can be derived from the file size and the video duration.
+function runSegment(inputPath, outputDir, segmentTimeSec, timeoutMs = 600000) {
   const outputPattern = path.join(outputDir, 'part_%03d.mp4');
-  const chunkSizeBytes = chunkSizeMB * 1024 * 1024;
-
   return new Promise((resolve, reject) => {
-    ffmpeg(inputPath)
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      err ? reject(err) : resolve();
+    };
+    const cmd = ffmpeg(inputPath)
       .outputOptions([
-        '-c copy',
-        '-map 0',
-        '-f segment',
-        '-segment_time', '600', // 10 min segments as fallback
-        '-segment_size', `${chunkSizeBytes}`,
-        '-reset_timestamps 1'
+        '-c', 'copy',
+        '-map', '0:v:0',
+        '-map', '0:a:0?',
+        '-f', 'segment',
+        '-segment_time', String(segmentTimeSec),
+        '-segment_format', 'mp4',
+        '-reset_timestamps', '1'
       ])
       .output(outputPattern)
-      .on('end', async () => {
-        try {
-          const files = await fs.readdir(outputDir);
-          const parts = files
-            .filter(f => f.endsWith('.mp4'))
-            .sort()
-            .map(f => path.join(outputDir, f));
-          resolve(parts);
-        } catch (e) {
-          reject(e);
-        }
-      })
-      .on('error', reject)
-      .run();
+      .on('end', () => finish())
+      .on('error', (e) => finish(e));
+    const timer = setTimeout(() => {
+      try { cmd.kill('SIGKILL'); } catch {}
+      finish(new Error('ffmpeg split timed out'));
+    }, timeoutMs);
+    cmd.run();
   });
 }
 
-async function withTimeout(promise, ms) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Telegram request timed out after ${ms / 1000}s`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+async function collectParts(outputDir) {
+  const files = (await fs.readdir(outputDir)).filter((f) => f.endsWith('.mp4')).sort();
+  const parts = [];
+  for (const f of files) {
+    const p = path.join(outputDir, f);
+    const st = await fs.stat(p);
+    parts.push({ path: p, size: st.size });
+  }
+  return parts;
+}
+
+async function splitVideo(inputPath, durationSec) {
+  const stats = await fs.stat(inputPath);
+  const sizeMB = stats.size / 1024 / 1024;
+  const targetMB = TARGET_PART_SIZE / 1024 / 1024;
+
+  // Aim slightly under the target so keyframe boundaries don't push a part over.
+  let segmentTime = 600;
+  if (durationSec > 0) {
+    segmentTime = Math.max(20, Math.floor((targetMB / sizeMB) * durationSec * 0.85));
+  }
+
+  let parts = [];
+  let dir = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const outDir = path.join(TEMP_DIR, `split_${Date.now()}_${attempt}`);
+    await fs.mkdir(outDir, { recursive: true });
+    console.log(`✂️ Splitting ${sizeMB.toFixed(1)}MB into ~${targetMB}MB parts (segment ${segmentTime}s)`);
+    await runSegment(inputPath, outDir, segmentTime);
+    parts = await collectParts(outDir);
+    if (!parts.length) {
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+      throw new Error('ffmpeg produced no parts');
+    }
+    const biggest = Math.max(...parts.map((p) => p.size));
+    if (biggest <= TELEGRAM_LIMIT) {
+      dir = outDir;
+      break;
+    }
+    // A part came out too big for Telegram: shrink the window and retry.
+    console.warn(`✂️ Part too big (${(biggest / 1024 / 1024).toFixed(1)}MB), retrying with ${Math.max(10, Math.floor(segmentTime / 2))}s`);
+    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    segmentTime = Math.max(10, Math.floor(segmentTime / 2));
+  }
+
+  if (!dir) {
+    for (const p of parts) await fs.unlink(p.path).catch(() => {});
+    throw new Error('نشد ویدیو را به بخش‌های زیر ۴۸ مگابایت تقسیم کنم');
+  }
+
+  console.log(`✂️ Split into ${parts.length} part(s): ${parts.map((p) => (p.size / 1024 / 1024).toFixed(1) + 'MB').join(', ')}`);
+  return parts;
 }
 
 async function sendWithRetry(fn, maxRetries = 3, delayMs = 3000) {
   for (let i = 0; i < maxRetries; i++) {
     try {
-      return await withTimeout(fn(), 180000); // 180s hard cap per attempt
+      return await fn();
     } catch (error) {
       console.error(`Attempt ${i + 1}/${maxRetries} failed:`, error.message);
       if (i === maxRetries - 1) throw error;
-      await new Promise(r => setTimeout(r, delayMs * (i + 1)));
+      await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
     }
   }
 }
@@ -292,10 +343,24 @@ async function telegramUpload(method, chatId, filePath, fileName, caption, field
   if (method === 'sendVideo') form.append('supports_streaming', 'true');
   form.append(field, new Blob([buf], { type: 'video/mp4' }), fileName);
 
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
-    method: 'POST',
-    body: form
-  });
+  // Give big parts enough time. ~8s per MB covers a ~10Mbit uplink.
+  const sizeMB = buf.length / 1024 / 1024;
+  const timeoutMs = Math.min(900000, 60000 + Math.ceil(sizeMB) * 8000);
+
+  let res;
+  try {
+    res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      throw new Error(`Telegram ${method} timeout after ${Math.round(timeoutMs / 1000)}s (${sizeMB.toFixed(1)}MB)`);
+    }
+    throw e;
+  }
+
   const text = await res.text();
   let json;
   try {
@@ -307,49 +372,46 @@ async function telegramUpload(method, chatId, filePath, fileName, caption, field
   return json;
 }
 
-async function sendVideoInParts(ctx, videoPath, fileName, caption) {
-  const stats = await fs.stat(videoPath);
+async function sendOne(ctx, filePath, fileName, caption) {
   const chatId = ctx.chat.id;
+  try {
+    await sendWithRetry(() => telegramUpload('sendVideo', chatId, filePath, fileName, caption, 'video'));
+  } catch (videoError) {
+    console.error('sendVideo failed, falling back to sendDocument:', videoError.message);
+    await sendWithRetry(() => telegramUpload('sendDocument', chatId, filePath, fileName, caption, 'document'));
+  }
+}
+
+async function sendVideoInParts(ctx, videoPath, fileName, caption, durationSec) {
+  const stats = await fs.stat(videoPath);
 
   if (stats.size <= MAX_FILE_SIZE) {
-    // Small enough to send directly
-    try {
-      await sendWithRetry(() => telegramUpload('sendVideo', chatId, videoPath, fileName, caption, 'video'));
-    } catch (videoError) {
-      console.error('sendVideo failed, falling back to sendDocument:', videoError.message);
-      await sendWithRetry(() => telegramUpload('sendDocument', chatId, videoPath, fileName, caption, 'document'));
-    }
+    await sendOne(ctx, videoPath, fileName, caption);
     return;
   }
 
-  // Split and send parts
-  await ctx.reply(`📦 فایل ${(stats.size / 1024 / 1024).toFixed(1)}MB است، در حال تقسیم به بخش‌های ۲۵ مگابایتی...`);
+  await ctx.reply(`📦 فایل ${(stats.size / 1024 / 1024).toFixed(1)}MB است، در حال تقسیم به بخش‌های هم‌اندازه...`);
 
-  const parts = await splitVideo(videoPath);
+  const parts = await splitVideo(videoPath, durationSec);
 
   for (let i = 0; i < parts.length; i++) {
-    const partPath = parts[i];
-    const partStats = await fs.stat(partPath);
-    const partName = fileName.replace('.mp4', `_part${i + 1}.mp4`);
+    const { path: partPath, size } = parts[i];
+    const partName = fileName.replace(/\.mp4$/i, `_part${i + 1}.mp4`);
 
-    await sendWithRetry(() =>
-      telegramUpload(
-        'sendVideo',
-        chatId,
-        partPath,
-        partName,
-        `${caption}\n\n📎 بخش ${i + 1} از ${parts.length} (${(partStats.size / 1024 / 1024).toFixed(1)}MB)`,
-        'video'
-      )
+    console.log(`📤 Sending part ${i + 1}/${parts.length} (${(size / 1024 / 1024).toFixed(1)}MB)`);
+
+    await sendOne(
+      ctx,
+      partPath,
+      partName,
+      `${caption}\n\n📎 بخش ${i + 1} از ${parts.length} (${(size / 1024 / 1024).toFixed(1)}MB)`
     );
 
-    // Clean up part after sending
     await fs.unlink(partPath).catch(() => {});
   }
 
-  // Clean up split directory
-  const splitDir = path.dirname(parts[0]);
-  await fs.rmdir(splitDir).catch(() => {});
+  const splitDir = path.dirname(parts[0].path);
+  await fs.rm(splitDir, { recursive: true, force: true }).catch(() => {});
 }
 
 async function processDownload(ctx, url, platform) {
@@ -426,7 +488,7 @@ async function downloadAndSend(ctx, url, platform) {
     );
 
     // Send
-    await sendVideoInParts(ctx, outputPath, fileName, `📹 ${title}\n🔗 ${url}`);
+    await sendVideoInParts(ctx, outputPath, fileName, `📹 ${title}\n🔗 ${url}`, duration);
 
     // Cleanup
     await fs.unlink(outputPath).catch(() => {});
