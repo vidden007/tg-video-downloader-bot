@@ -126,8 +126,9 @@ const ytDlpWrap = new YoutubeDlWrap(YTDLP_PATH);
 
 // Bot setup; Telegram goes direct unless TELEGRAM_PROXY_URL is set.
 const botOptions = {
-  // Large video uploads can take longer than Telegraf's 90s default.
-  handlerTimeout: 300000,
+  // Safety net only: the text handler returns immediately and processes the
+  // download in the background, so heavy files can take as long as they need.
+  handlerTimeout: 6 * 60 * 60 * 1000,
   ...(TELEGRAM_PROXY_URL
     ? {
         telegram: {
@@ -527,8 +528,14 @@ bot.on('text', async (ctx) => {
     return;
   }
 
+  // Do not await the download here. Telegraf runs the update handler with a
+  // timeout and processes updates one by one; a long download/upload would hit
+  // "Promise timed out after N milliseconds" and block every other message.
+  // processDownload handles its own errors and per-user queuing.
   for (const { url, platform } of urls) {
-    await processDownload(ctx, url, platform);
+    processDownload(ctx, url, platform).catch((err) => {
+      console.error('Unhandled processDownload error:', err && (err.message || err));
+    });
   }
 });
 
