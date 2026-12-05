@@ -9,6 +9,7 @@ import { fileURLToPath } from 'url';
 import pLimit from 'p-limit';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import http from 'node:http';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -460,6 +461,17 @@ bot.catch((err, ctx) => {
   }
   ctx.reply('⚠️ خطا: ' + (err.message || 'خطای داخلی')).catch(() => {});
 });
+
+// Altare (and most PaaS hosts) only finish a deploy switch after the app answers
+// an HTTP health check. Without a listener the old container kept running next
+// to the new one, so both polled Telegram and fought over getUpdates (409).
+const HEALTH_PORT = Number(process.env.PORT) || 3000;
+const healthServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+  res.end('ok');
+});
+healthServer.on('error', (e) => console.warn('⚠️ Health server error:', e.message));
+healthServer.listen(HEALTH_PORT, () => console.log(`🌐 Health server listening on :${HEALTH_PORT}`));
 
 // Graceful shutdown
 process.once('SIGINT', () => bot.stop('SIGINT'));
